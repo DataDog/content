@@ -1,0 +1,19 @@
+name: Datadog Schedule
+# GitHub runs a schedule only on the default branch, and master mirrors
+# ComplianceAsCode master, so this file alone carries the schedules of the
+# datadog branch: it calls the workflows of the head of datadog, which
+# hold the logic. Upstream has no file of that name, so a sync of master
+# keeps it, unless it discards the commits of master.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  rebase:
+    name: Rebase dry run
+    if: github.repository == 'DataDog/content'
+    uses: DataDog/content/.github/workflows/datadog-rebase.yaml@datadog
+    permissions:
+      contents: read
+      issues: write

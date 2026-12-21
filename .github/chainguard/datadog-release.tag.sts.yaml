@@ -1,0 +1,17 @@
+# Docs: https://datadoghq.atlassian.net/wiki/spaces/SECENG/pages/5138645099/User+guide+dd-octo-sts
+issuer: https://token.actions.githubusercontent.com
+
+# Only the tag job of .github/workflows/datadog-release.yaml, run by a push
+# to the datadog branch and approved in the datadog-release-tag
+# environment, can exchange its OIDC token for this one, which pushes the
+# release tag: a tag that GITHUB_TOKEN pushes runs no workflow. A job in an
+# environment gets the subject of the environment, not of the ref.
+subject: repo:DataDog/content:environment:datadog-release-tag
+
+claim_pattern:
+  event_name: push
+  ref: refs/heads/datadog
+  job_workflow_ref: DataDog/content/\.github/workflows/datadog-release\.yaml@refs/heads/datadog
+
+permissions:
+  contents: write # push the v<release>-dd.<YYYYMMDD>.<N> tag
