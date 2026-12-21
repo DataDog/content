@@ -426,6 +426,178 @@ class DatadogTest(unittest.TestCase):
             notes = f.read()
         self.assertIn("- Add the PR (`pr`, example/upstream#1)", notes)
 
+    def refs(self):
+        return self.f.git("for-each-ref", "--format=%(refname) %(objectname)")
+
+    def dry_run(self, new):
+        """Runs rebase --dry-run onto new, and checks that it moved no ref
+        and left no rebase state. Returns the result and the JSON report."""
+        before = self.refs()
+        out = os.path.join(self.f.dir, "report.json")
+        r = self.f.run("rebase", "--dry-run", "--json", out, new)
+        self.assertEqual(self.refs(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.f.dir, ".git", "datadog-rebase.json")))
+        with open(out) as f:
+            return r, json.load(f)
+
+    def test_rebase_dry_run(self):
+        self.assertOK(self.f.run("sync"))
+        new = self.f.commit(self.base, {"m": "m\n"}, "upstream moves")
+        r, report = self.dry_run(new)
+        self.assertOK(r)
+        self.assertTrue(report["clean"])
+        self.assertEqual((report["base"], report["new"]), (self.base, new))
+        self.assertEqual(report["upstream_commits"], 1)
+        self.assertEqual(report["conflicts"], [])
+        self.assertIn("**Clean**", r.stdout)
+        head = report["datadog"]
+        self.assertEqual(self.f.show(head, "m"), "m\n")
+        self.assertEqual(self.f.show(head, "a"), "1\nA\n3\n")
+        listed = yaml.safe_load(self.f.show(head, ".datadog/branches.yml"))
+        self.assertEqual(listed["base"], new)
+        self.assertEqual(len(self.f.git("rev-list", head, "^" + new).split()), 5)
+        # The real rebase builds the same trees.
+        self.assertOK(self.f.run("rebase", new))
+        self.assertEqual(self.f.git("rev-parse", "refs/heads/datadog^{tree}"),
+                         self.f.git("rev-parse", head + "^{tree}"))
+
+    def test_rebase_dry_run_reports_every_conflict(self):
+        self.assertOK(self.f.run("sync"))
+        new = self.f.commit(self.base, {"a": "1\nU\n3\n", "c": "w\n"}, "upstream changes a, c")
+        r, report = self.dry_run(new)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(report["clean"])
+        self.assertIsNone(report["datadog"])
+        self.assertEqual([(c["stage"], c["branch"], c["commit"], c["onto"], c["paths"])
+                          for c in report["conflicts"]],
+                         [("rebase", "topic-a", self.a, new, ["a"]),
+                          ("rebase", "topic-c", self.c, new, ["c"])])
+        self.assertEqual(report["blocked"], [{"branch": "topic-b", "after": "topic-a"}])
+        self.assertIn("**2 conflicting entries**", r.stdout)
+        self.assertIn("| `topic-c` | rebase | %s topic c | `c` |" % self.c[:12], r.stdout)
+        self.assertIn("`topic-b` (on `topic-a`)", r.stdout)
+        # The real rebase stops on the first.
+        self.assertFails(self.f.run("rebase", new), "topic-a")
+
+    def test_rebase_dry_run_reports_a_sync_conflict(self):
+        # rebase leaves the squash of a pull request on its fork point, so
+        # its conflict with upstream shows in the sync.
+        self.assertOK(self.f.run("sync"))
+        new = self.f.commit(self.base, {"pr": "other\n"}, "upstream adds pr")
+        r, report = self.dry_run(new)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual([(c["stage"], c["branch"], c["commit"], c["paths"])
+                          for c in report["conflicts"]],
+                         [("sync", "pr", self.pr2, ["pr"])])
+        self.assertEqual(report["blocked"], [])
+        self.assertIn("| `pr` | sync |", r.stdout)
+
+    def test_rebase_dry_run_reports_an_upstream_change(self):
+        self.assertOK(self.f.run("sync"))
+        new = self.f.commit(self.base, {"c": "y\n"}, "upstream takes topic c")
+        r, report = self.dry_run(new)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(report["upstream"], ["topic-c"])
+        self.assertIn("topic-c contributes no commit", report["error"])
+        self.assertIn("to drop from the list: `topic-c`", r.stdout)
+
+    def test_rebase_dry_run_moves_on_datadog(self):
+        self.add_on_datadog({"b": "b\nx\n"})
+        self.assertOK(self.f.run("sync"))
+        new = self.f.commit(self.base, {"m": "m\n"}, "upstream moves")
+        r, report = self.dry_run(new)
+        self.assertOK(r)
+        self.assertEqual(self.f.show(report["datadog"], "b"), "b\nx\n")
+
+    def test_rebase_dry_run_restacks_on_datadog(self):
+        # A branch stacked on one built on datadog follows it, as restack
+        # moves it after the sync moved the branch below.
+        x = self.add_on_datadog({"b": "b\nx\n"})
+        self.f.branch("topic-f", self.f.commit(x, {"f": "f\n"}, "topic f on dd-x"))
+        self.entries.insert(5, {"pick": "topic-f"})
+        self.write_list()
+        self.assertOK(self.f.run("sync"))
+        self.assertOK(self.f.run("check"))
+        new = self.f.commit(self.base, {"m": "m\n"}, "upstream moves")
+        r, report = self.dry_run(new)
+        self.assertOK(r)
+        self.assertEqual(report["restacked"], ["topic-f"])
+        self.assertIn("restacked before syncing again", r.stdout)
+        head = report["datadog"]
+        self.assertEqual(self.f.show(head, "f"), "f\n")
+        self.assertEqual(self.f.show(head, "m"), "m\n")
+
+    def test_rebase_dry_run_usage(self):
+        self.assertFails(self.f.run("rebase", "--dry-run", "--continue"), "not --continue")
+        self.assertFails(self.f.run("rebase", "--json", "x", self.base), "needs --dry-run")
+
+
+class NextTagTest(unittest.TestCase):
+    """next-tag on a fixture whose base was committed on 2023-11-14 UTC."""
+
+    def setUp(self):
+        self.f = f = Fixture()
+        self.addCleanup(f.close)
+        self.base = f.commit(None, {"a": "1\n"}, "base")
+        doc = {"base": self.base, "upstream": "example/upstream",
+               "entries": [{"pick": "datadog-release"}]}
+        f.branch("datadog-release", f.commit(self.base, {
+            ".datadog/branches.yml": yaml.safe_dump(doc, sort_keys=False)}, "list"))
+        self.assertEqual(f.run("sync").returncode, 0)
+        self.head = f.head("datadog")
+        self.releases = os.path.join(f.dir, "releases.json")
+        self.write_releases([
+            ("v0.1.83", "2023-11-15T00:00:00Z", False, False),
+            ("v0.1.82-rc", "2023-11-14T10:00:00Z", False, True),
+            ("v0.1.82-draft", "2023-11-14T09:00:00Z", True, False),
+            ("v0.1.82", "2023-11-01T00:00:00Z", False, False),
+            ("v0.1.81", "2023-08-01T00:00:00Z", False, False),
+        ])
+
+    def write_releases(self, rows):
+        with open(self.releases, "w") as f:
+            json.dump([{"tag_name": t, "published_at": p, "prerelease": pre, "draft": d}
+                       for t, p, d, pre in rows], f)
+
+    def next_tag(self, *args):
+        return self.f.run("next-tag", "--releases", self.releases, *args)
+
+    def test_latest_release(self):
+        with open(self.releases) as f:
+            releases = json.load(f)
+        m = load_tool()
+        self.assertEqual(m.latest_release(releases, 1700000000), "v0.1.82")
+        self.assertEqual(m.latest_release(releases, 1800000000), "v0.1.83")
+        self.assertRaises(m.Error, m.latest_release, releases, 1600000000)
+
+    def test_first_and_next(self):
+        r = self.next_tag()
+        self.assertEqual((r.returncode, r.stdout), (0, "v0.1.82-dd.20231114.1\n"), r.stderr)
+        self.assertEqual(self.next_tag("--prefix").stdout, "v0.1.82-dd.20231114\n")
+        self.f.git("tag", "v0.1.82-dd.20231114.1", self.base)
+        self.f.git("tag", "-a", "-m", "x", "v0.1.82-dd.20231114.3", self.base)
+        self.f.git("tag", "v0.1.82-dd.20231114.30-x", self.base)
+        self.f.git("tag", "v0.1.82-dd.20231113.9", self.base)
+        self.f.git("tag", "v0.1.81-dd.20231114.7", self.base)
+        self.assertEqual(self.next_tag().stdout, "v0.1.82-dd.20231114.4\n")
+
+    def test_tagged_already(self):
+        self.f.git("tag", "-a", "-m", "x", "v0.1.82-dd.20231114.2", self.head)
+        self.assertNotEqual(self.next_tag().returncode, 0)
+        self.assertIn("is v0.1.82-dd.20231114.2 already", self.next_tag().stderr)
+        self.assertEqual(self.next_tag(self.base).stdout, "v0.1.82-dd.20231114.3\n")
+
+    def test_base(self):
+        later = self.f.git("commit-tree", self.base + "^{tree}", "-p", self.base,
+                           stdin="upstream moves\n",
+                           env={"GIT_COMMITTER_DATE": "1800000000 +0000"})
+        self.assertEqual(self.next_tag("--base", later, "--prefix").stdout,
+                         "v0.1.83-dd.20270115\n")
+
+    def test_no_release(self):
+        self.write_releases([("v0.1.83", "2023-11-15T00:00:00Z", False, False)])
+        self.assertIn("after the base", self.next_tag().stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

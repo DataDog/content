@@ -1,0 +1,70 @@
+name: Build the Datadog CIS products
+description: >
+  Builds the CIS products of the datadog branch with a version, as a
+  release ships them, and checks the zip: the release workflow builds the
+  pushed commit with it, the rebase dry run the rebased one. The job
+  installs the dependencies and checks the commit out first.
+inputs:
+  version:
+    description: The version of every data stream, such as 0.1.82-dd.20261022.1
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install python deps
+      shell: bash
+      run: pip install -r requirements-base.txt -r test-requirements.txt
+    - name: Pin the build time to the commit time
+      shell: bash
+      run: |
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+    - name: Configure
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        cmake -S . -B build -G Ninja -DSSG_PRODUCT_DEFAULT=OFF \
+          -DSSG_PRODUCT_RHEL7=ON -DSSG_PRODUCT_RHEL8=ON -DSSG_PRODUCT_RHEL9=ON \
+          -DSSG_PRODUCT_RHEL10=ON -DSSG_PRODUCT_ALMALINUX9=ON -DSSG_PRODUCT_AL2023=ON \
+          -DSSG_PRODUCT_UBUNTU2004=ON -DSSG_PRODUCT_UBUNTU2204=ON -DSSG_PRODUCT_UBUNTU2404=ON \
+          -DSSG_CENTOS_DERIVATIVES_ENABLED=OFF -DSSG_AMZN_DERIVATIVES_ENABLED=ON \
+          -DSSG_VERSION_OVERRIDE="$VERSION"
+    - name: Build
+      shell: bash
+      run: ninja -C build all
+    - name: Build the zip
+      shell: bash
+      run: ninja -C build zipfile
+    - name: Check the zip
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        python3 - "build/zipfile/scap-security-guide-$VERSION.zip" "$VERSION" <<'PY'
+        import re
+        import sys
+        import zipfile
+        path, version = sys.argv[1:]
+        products = ["rhel7", "amzn2", "rhel8", "rhel9", "rhel10", "almalinux9", "al2023",
+                    "ubuntu2004", "ubuntu2204", "ubuntu2404"]
+        z = zipfile.ZipFile(path)
+        names = {n.rsplit("/", 1)[-1]: n for n in z.namelist()}
+        for p in products:
+            ds = names["ssg-%s-ds.xml" % p]
+            text = z.read(ds).decode()
+            m = re.search(r"<xccdf-1\.2:version update=\"[^\"]*\">([^<]*)<", text)
+            if not m or m.group(1) != version:
+                sys.exit("%s: XCCDF version %s, want %s" % (ds, m and m.group(1), version))
+        print("zip holds the data streams of %s, version %s" % (", ".join(products), version))
+        for p in ["ubuntu2004", "ubuntu2204", "ubuntu2404"]:
+            text = z.read(names["ssg-%s-ds.xml" % p]).decode()
+            m = re.search(r'content_profile_stig">(.*?)</xccdf-1\.2:Profile>', text, re.S)
+            m = m and re.search(r"<xccdf-1\.2:version>([^<]*)<", m.group(1))
+            if not m:
+                sys.exit("ssg-%s-ds.xml: the stig profile names no version" % p)
+            manual = "disa-stig-%s-%s-xccdf-manual.xml" % (p, m.group(1).lower())
+            if not names.get(manual, "").endswith("/references/" + manual):
+                sys.exit("zip lacks references/%s" % manual)
+        print("zip holds the DISA STIG manuals of the Ubuntu products")
+        PY

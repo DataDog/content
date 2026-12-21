@@ -25,8 +25,9 @@ and ends with two trailers that name the source:
 - `resolve/<branch>.yml`: when the pick of a branch conflicts with the
   branches before it, the texts that replace each conflict block, in order.
 - `datadog.py`: `list`, `sync`, `check`, `restack` the branches stacked on an
-  amended one, `rebase` onto a new upstream master, `push` to DataDog/content,
-  and `notes` for a release.
+  amended one, `rebase` onto a new upstream master or try it with
+  `rebase --dry-run`, `push` to DataDog/content, `notes` for a release, and
+  `next-tag` to name it.
 - `tests/`: `python3 -m unittest discover -s .datadog/tests`.
 
 ## Changing a branch
@@ -54,3 +55,38 @@ publishes `scap-security-guide-<version>.zip`, its `.sha512`, and
 A push to `datadog` runs the same check and build as a dry run and keeps the
 zip for 14 days. The workflow refuses a tag whose release exists, so a bad
 release gets the next tag.
+
+`datadog.py next-tag` prints the tag the head of `datadog` takes next, from
+the tags that exist, the base, and upstream's releases (fetched, or read
+from `--releases`); `--prefix` prints `v<release>-dd.<YYYYMMDD>`, which the
+workflow requires of a pushed tag. When the repository variable
+`DATADOG_RELEASE_AUTO_TAG` is `true`, a push to `datadog` whose check and
+build pass also runs the job `tag`, which waits for a reviewer of the
+environment `datadog-release-tag` to approve it, then pushes that tag as
+dd-octo-sts, under `.github/chainguard/datadog-release.tag.sts.yaml` of
+`master`. The tag runs the workflow again, and so publishes the release.
+A newer push cancels a tag still waiting, and the job tags nothing when
+`datadog` moved on or its head has a tag already.
+
+## Rebase dry run
+
+`datadog.py rebase --dry-run <upstream master>` tries the rebase, then the
+sync and the check of the moved branches, without moving a ref or writing
+the rebase state: the commits it writes are unsigned and stay unreferenced.
+It goes on past a conflicting branch, skips the branches stacked on it,
+restacks the branches stacked on one that the sync moved onto the new
+datadog state, and syncs again, as one would by hand, and prints a
+Markdown report of every conflict, with its stage (`rebase` for a branch
+onto upstream, `sync` for a pick onto the branches before it) and its
+paths, the branches upstream took, and the commit `datadog` would become;
+`--json` writes the same report as JSON. It exits 1 unless the rebase is
+clean.
+
+`.github/workflows/datadog-rebase.yaml` runs it every day onto the latest
+upstream master, builds and tests the rebased branch as a release would,
+and keeps one issue labelled `datadog-rebase` up to date: it opens the
+issue when the stack, the build or the tests break, rewrites it on every
+run, and closes it when they pass again. GitHub runs a schedule only on
+the default branch, `master`, so `.github/workflows/datadog-schedule.yaml`
+there calls the workflow at `@datadog`, which runs the tooling of the head
+of `datadog`.

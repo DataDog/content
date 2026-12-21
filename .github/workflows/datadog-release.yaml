@@ -5,9 +5,6 @@ on:
     tags: ['v*.*.*-dd.*']
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
 jobs:
   check:
     name: Check the datadog branch
@@ -36,36 +33,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           base=$(python3 -c 'import yaml; print(yaml.safe_load(open(".datadog/branches.yml"))["base"])')
-          date=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d "$base")
           curl -sfS -H "Authorization: Bearer $GH_TOKEN" -o "$RUNNER_TEMP/releases.json" \
             "https://api.github.com/repos/ComplianceAsCode/content/releases?per_page=100"
-          release=$(python3 - "$RUNNER_TEMP/releases.json" "$(git log -1 --format=%ct "$base")" <<'EOF'
-          import datetime
-          import json
-          import sys
-          # The latest release is the newest one upstream published before
-          # the base: release tags sit on stabilization branches, off master.
-          path, base = sys.argv[1], int(sys.argv[2])
-          best = None
-          for r in json.load(open(path)):
-              if r["draft"] or r["prerelease"] or not r["published_at"]:
-                  continue
-              t = datetime.datetime.fromisoformat(r["published_at"].replace("Z", "+00:00"))
-              if t.timestamp() <= base and (best is None or t > best[0]):
-                  best = (t, r["tag_name"])
-          if best is None:
-              sys.exit("upstream published its releases after the base")
-          print(best[1])
-          EOF
-          )
+          # v<release>-dd.<YYYYMMDD>: the newest release upstream published
+          # before the base, and the base's UTC commit date.
+          prefix=$(python3 .datadog/datadog.py next-tag --prefix --base "$base" \
+            --releases "$RUNNER_TEMP/releases.json")
           case "$GITHUB_REF" in
           refs/tags/*)
             tag=${GITHUB_REF#refs/tags/}
             test "$(git rev-parse "$GITHUB_SHA")" = "$(git rev-parse refs/remotes/origin/datadog)" ||
               { echo "$tag does not point at the head of datadog"; exit 1; }
             case "$tag" in
-            "$release-dd.$date".*) ;;
-            *) echo "$tag should start with $release-dd.$date (latest upstream release, base date)"; exit 1 ;;
+            "$prefix".*) ;;
+            *) echo "$tag should start with $prefix (latest upstream release, base date)"; exit 1 ;;
             esac
             code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
@@ -73,7 +54,7 @@ jobs:
               { echo "$tag: the release exists already (HTTP $code), so tag the next N"; exit 1; }
             ;;
           *)
-            tag=$release-dd.$date.0
+            tag=$prefix.0
             ;;
           esac
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
@@ -97,55 +78,12 @@ jobs:
         run: dnf install -y cmake ninja-build openscap-utils python3-pip python3-devel gcc-c++ ansible ansible-lint libxslt git
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install python deps
-        run: pip install -r requirements-base.txt -r test-requirements.txt
-      - name: Pin the build time to the commit time
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-      - name: Configure
-        run: |
-          cmake -S . -B build -G Ninja -DSSG_PRODUCT_DEFAULT=OFF \
-            -DSSG_PRODUCT_RHEL7=ON -DSSG_PRODUCT_RHEL8=ON -DSSG_PRODUCT_RHEL9=ON \
-            -DSSG_PRODUCT_RHEL10=ON -DSSG_PRODUCT_ALMALINUX9=ON -DSSG_PRODUCT_AL2023=ON \
-            -DSSG_PRODUCT_UBUNTU2004=ON -DSSG_PRODUCT_UBUNTU2204=ON -DSSG_PRODUCT_UBUNTU2404=ON \
-            -DSSG_CENTOS_DERIVATIVES_ENABLED=OFF -DSSG_AMZN_DERIVATIVES_ENABLED=ON \
-            -DSSG_VERSION_OVERRIDE="$VERSION"
       - name: Build
-        run: ninja -C build all
-      - name: Build the zip
-        run: ninja -C build zipfile
+        uses: ./.github/actions/datadog-build
+        with:
+          version: ${{ env.VERSION }}
       - name: Test
         run: ctest --test-dir build -L quick --output-on-failure
-      - name: Check the zip
-        run: |
-          python3 - "build/zipfile/scap-security-guide-$VERSION.zip" "$VERSION" <<'EOF'
-          import re
-          import sys
-          import zipfile
-          path, version = sys.argv[1:]
-          products = ["rhel7", "amzn2", "rhel8", "rhel9", "rhel10", "almalinux9", "al2023",
-                      "ubuntu2004", "ubuntu2204", "ubuntu2404"]
-          z = zipfile.ZipFile(path)
-          names = {n.rsplit("/", 1)[-1]: n for n in z.namelist()}
-          for p in products:
-              ds = names["ssg-%s-ds.xml" % p]
-              text = z.read(ds).decode()
-              m = re.search(r"<xccdf-1\.2:version update=\"[^\"]*\">([^<]*)<", text)
-              if not m or m.group(1) != version:
-                  sys.exit("%s: XCCDF version %s, want %s" % (ds, m and m.group(1), version))
-          print("zip holds the data streams of %s, version %s" % (", ".join(products), version))
-          for p in ["ubuntu2004", "ubuntu2204", "ubuntu2404"]:
-              text = z.read(names["ssg-%s-ds.xml" % p]).decode()
-              m = re.search(r'content_profile_stig">(.*?)</xccdf-1\.2:Profile>', text, re.S)
-              m = m and re.search(r"<xccdf-1\.2:version>([^<]*)<", m.group(1))
-              if not m:
-                  sys.exit("ssg-%s-ds.xml: the stig profile names no version" % p)
-              manual = "disa-stig-%s-%s-xccdf-manual.xml" % (p, m.group(1).lower())
-              if not names.get(manual, "").endswith("/references/" + manual):
-                  sys.exit("zip lacks references/%s" % manual)
-          print("zip holds the DISA STIG manuals of the Ubuntu products")
-          EOF
       - name: Keep the zip
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -154,11 +92,87 @@ jobs:
             build/zipfile/scap-security-guide-*.zip
             build/zipfile/scap-security-guide-*.zip.sha512
           retention-days: 14
+  tag:
+    name: Tag the release
+    # After a push to datadog whose check and build pass, tag its head with
+    # the next v<release>-dd.<YYYYMMDD>.<N>, as next-tag computes it. The
+    # tag runs this workflow again, which checks it and publishes the
+    # release. The environment's required reviewers approve each tag; the
+    # variable keeps the job off until they are set up.
+    if: github.ref == 'refs/heads/datadog' && vars.DATADOG_RELEASE_AUTO_TAG == 'true'
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    container:
+      image: registry.fedoraproject.org/fedora@sha256:a32cc6149ce88510a5e23ce249d42681d61758d5851c398d29a76e5c94d1ed72
+    environment: datadog-release-tag
+    # A newer push replaces a tag still waiting for its approval.
+    concurrency:
+      group: datadog-release-tag
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Install Deps
+        run: dnf install -y git python3-pyyaml
+      # A GITHUB_TOKEN push triggers no workflow, so the tag goes out as
+      # dd-octo-sts, under .github/chainguard/datadog-release.tag.sts.yaml
+      # of the default branch.
+      - name: Get a token that pushes the tag
+        id: octo-sts
+        uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
+        with:
+          scope: DataDog/content
+          policy: datadog-release.tag
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.octo-sts.outputs.token }}
+      - name: Tag the head of datadog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          head=$(git ls-remote origin refs/heads/datadog | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::notice::datadog moved on to $head: the run of that push tags it"
+            exit 0
+          fi
+          tagged=$(git tag --points-at "$GITHUB_SHA" -l 'v*-dd.*')
+          if [ -n "$tagged" ]; then
+            echo "::notice::$GITHUB_SHA is $tagged already"
+            exit 0
+          fi
+          base=$(python3 -c 'import yaml; print(yaml.safe_load(open(".datadog/branches.yml"))["base"])')
+          curl -sfS -H "Authorization: Bearer $GH_TOKEN" -o "$RUNNER_TEMP/releases.json" \
+            "https://api.github.com/repos/ComplianceAsCode/content/releases?per_page=100"
+          tag=$(python3 .datadog/datadog.py next-tag --base "$base" \
+            --releases "$RUNNER_TEMP/releases.json" "$GITHUB_SHA")
+          python3 .datadog/datadog.py --remote origin notes "$tag" "$RUNNER_TEMP/notes" \
+            --rev "$GITHUB_SHA"
+          release=${tag%%-dd.*}
+          {
+            echo "ComplianceAsCode ${release#v} with the Datadog branches"
+            echo
+            echo "Tagged by $RUN_URL, as approved in the datadog-release-tag environment."
+            echo
+            cat "$RUNNER_TEMP/notes/notes.md"
+          } > "$RUNNER_TEMP/message"
+          git config user.name "dd-octo-sts[bot]"
+          git config user.email "200755185+dd-octo-sts[bot]@users.noreply.github.com"
+          git tag -a -F "$RUNNER_TEMP/message" "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+          echo "Tagged $GITHUB_SHA as \`$tag\`." >> "$GITHUB_STEP_SUMMARY"
   release:
     name: Publish the release
     if: startsWith(github.ref, 'refs/tags/')
     needs: [check, build]
     runs-on: ubuntu-latest
+    concurrency:
+      group: datadog-release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write

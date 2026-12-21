@@ -40,17 +40,37 @@ commands:
                       move the branches stacked on old onto branch's head
   rebase base         move every branch onto the new base, then sync
   rebase --continue   resume a rebase stopped by a conflict
+  rebase --dry-run [--json file] base
+                      try the rebase and the sync, moving no ref, and report
+                      every conflict in Markdown, and in JSON to file
   push [url]          check, then push every changed branch and datadog
   notes tag dir       write notes.md and manifest.json for the release tag
+  next-tag [--prefix] print the next release tag of rev (datadog)
+
+A dry run keeps the commits it writes, unsigned, but moves no ref and
+writes no rebase state: it records each move in memory, and reads it back
+in place of the ref. It goes on past a conflicting branch, skipping the
+branches stacked on it, so it reports every branch that needs a hand
+rebase. When every branch moves, it runs the sync, restacks the branches
+stacked on one that the sync moved and syncs again, then runs the check,
+and names the commit the datadog branch would become.
+
+The next release tag is v<release>-dd.<YYYYMMDD>.<N>: <release> is the
+newest release that upstream published before the base, <YYYYMMDD> the
+UTC commit date of the base, and <N> one more than the last tag with that
+prefix, from 1. The release workflow checks a pushed tag the same way.
 """
 
 import argparse
+import contextlib
+import datetime
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
 
 import yaml
 
@@ -70,19 +90,22 @@ class Error(Exception):
 
 
 class Conflict(Error):
-    def __init__(self, branch, commit, paths, onto, mbase):
-        Error.__init__(self, "%s: %s conflicts in %s, picked onto %s with merge base %s"
+    def __init__(self, branch, commit, paths, onto, mbase, message=None):
+        Error.__init__(self, message or "%s: %s conflicts in %s, picked onto %s with merge base %s"
                        % (branch, commit[:12], ", ".join(paths), onto, mbase))
         self.branch = branch
         self.commit = commit
         self.paths = paths
+        self.onto = onto
 
 
 class Repo:
-    def __init__(self, path, remote=None, sign=True):
+    def __init__(self, path, remote=None, sign=True, dry=False):
         self.path = path
         self.remote = remote
         self.sign = sign
+        # A dry run records its ref updates here, and reads them back.
+        self.moved = {} if dry else None
 
     def git(self, *args, stdin=None, env=None, check=True):
         e = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
@@ -106,7 +129,14 @@ class Repo:
         return self.out("rev-parse", "--verify", name + "^{commit}")
 
     def head(self, branch):
+        if self.moved and branch in self.moved:
+            return self.moved[branch]
         return self.rev(self.ref(branch))
+
+    def has_head(self, branch):
+        if self.moved and branch in self.moved:
+            return True
+        return self.has(self.ref(branch))
 
     def has(self, name):
         return self.git("rev-parse", "--verify", "-q", name + "^{commit}",
@@ -153,6 +183,9 @@ class Repo:
         return self.out("log", "-1", "--format=%cd", "--date=raw", rev)
 
     def update_ref(self, branch, new, old):
+        if self.moved is not None:
+            self.moved[branch] = new
+            return
         ref = "refs/heads/%s" % branch
         head = self.git("symbolic-ref", "-q", "HEAD", check=False).stdout.strip()
         if head == ref:
@@ -308,10 +341,11 @@ def restack_on(repo, steps_, cur, resolutions):
         try:
             tree = pick_tree(repo, at, s, resolutions)
         except Conflict as c:
-            raise Error("%s: %s conflicts with the datadog commit %s in %s. Rebase the branch "
-                        "onto %s by hand, sign it, move refs/heads/%s, then sync again"
-                        % (name, s.source[:12], cur[:12], ", ".join(c.paths), cur,
-                           name)) from None
+            raise Conflict(name, s.source, c.paths, cur, s.mbase,
+                           "%s: %s conflicts with the datadog commit %s in %s. Rebase the "
+                           "branch onto %s by hand, sign it, move refs/heads/%s, then sync again"
+                           % (name, s.source[:12], cur[:12], ", ".join(c.paths), cur,
+                              name)) from None
         new = commit(repo, tree, at, author, message)
         out.append(Step("pick", name, new, at, author, trailers(message, name, new), True))
         at = new
@@ -399,8 +433,7 @@ def cmd_list(repo, args):
 def cmd_sync(repo, args):
     spec, base, resolutions = load(repo)
     st, _ = steps(repo, spec, base)
-    target = repo.ref(TARGET)
-    old = repo.rev(target) if repo.has(target) else None
+    old = repo.head(TARGET) if repo.has_head(TARGET) else None
     existing, linear = chain(repo, base, old) if old else ([], False)
     if not linear:
         existing = []
@@ -431,6 +464,7 @@ def cmd_sync(repo, args):
         repo.update_ref(TARGET, cur, old)
     print("datadog %s: %d commits on %s, %d kept, %d new"
           % (cur[:12], len(st), base[:12], kept, built))
+    return cur
 
 
 def problems(repo, spec, base, resolutions, target, trees=True):
@@ -558,6 +592,8 @@ def state_path(repo, args):
 
 
 def cmd_rebase(repo, args):
+    if args.dry_run:
+        return rebase_dry_run(repo, args)
     path = state_path(repo, args)
     if args.cont:
         with open(path) as f:
@@ -565,15 +601,38 @@ def cmd_rebase(repo, args):
     else:
         if os.path.exists(path):
             raise Error("a rebase is in progress (%s): use --continue" % path)
-        spec, base, _ = load(repo)
-        new = repo.rev(args.base)
-        if not repo.ancestor(base, new):
-            raise Error("%s does not descend from the base %s" % (new[:12], base[:12]))
-        st, heads = steps(repo, spec, base)
-        state = {"base": base, "new": new, "heads": heads, "moved": {}, "done": [],
-                 "dropped": [], "entries": spec["entries"]}
+        state = rebase_state(repo, args.base)
+    move_branches(repo, state, path)
+    if os.path.exists(path):
+        os.unlink(path)
+    new = state["new"]
+    rebase_list(repo, new)
+    print("rebase: every branch is on %s" % new[:12])
+    for d in state["dropped"]:
+        print("rebase: %s %s became empty" % (d["branch"], d["commit"][:12]))
+    cmd_sync(repo, args)
+
+
+def rebase_state(repo, rev):
+    spec, base, _ = load(repo)
+    new = repo.rev(rev)
+    if not repo.ancestor(base, new):
+        raise Error("%s does not descend from the base %s" % (new[:12], base[:12]))
+    st, heads = steps(repo, spec, base)
+    return {"base": base, "new": new, "heads": heads, "moved": {}, "done": [],
+            "dropped": [], "entries": spec["entries"]}
+
+
+def move_branches(repo, state, path=None):
+    """Moves every branch of the list onto the new base, or onto the moved
+    head of the branch it is stacked on. On a conflict, it saves the state
+    to path and stops; without a path, the dry run's, it records the
+    conflict in state["conflicts"], leaves the branch where it is, and goes
+    on, recording in state["blocked"] the branches stacked on a branch left
+    behind."""
     base, new = state["base"], state["new"]
     moved, done = state["moved"], state["done"]
+    behind = {}
     seen = [base]
     for e in state["entries"]:
         name = entry_branch(e)
@@ -587,6 +646,10 @@ def cmd_rebase(repo, args):
         if name in done or "squash" in e:
             continue
         first_parent = repo.commit_info(own[0])[0][0]
+        if first_parent in behind:
+            behind[old_head] = behind[first_parent]
+            state["blocked"].append({"branch": name, "after": behind[first_parent]})
+            continue
         if repo.ancestor(first_parent, base):
             onto = new
         else:
@@ -608,30 +671,129 @@ def cmd_rebase(repo, args):
             parents, _, author, message = repo.commit_info(c)
             status, lines = repo.merge_tree(parents[0], cur, c)
             if status != 0:
+                paths = [x for x in lines[1:] if x]
+                if path is None:
+                    state["conflicts"].append({
+                        "stage": "rebase", "branch": name, "commit": c, "onto": cur,
+                        "subject": message.split("\n", 1)[0], "paths": paths})
+                    behind[old_head] = name
+                    break
                 state["stopped"] = {"branch": name, "commit": c, "onto": cur}
                 with open(path, "w") as f:
                     json.dump(state, f, indent=1)
                 raise Error("%s: %s conflicts with %s in %s. Rebase the branch onto %s by "
                             "hand, sign it, move refs/heads/%s, then run rebase --continue"
-                            % (name, c[:12], cur[:12], ", ".join(x for x in lines[1:] if x),
-                               cur, name))
+                            % (name, c[:12], cur[:12], ", ".join(paths), cur, name))
             tree = lines[0].strip()
             if tree == repo.commit_info(cur)[1]:
                 state["dropped"].append({"branch": name, "commit": c})
                 continue
             cur = commit(repo, tree, cur, author, message)
-        if cur == onto:
-            print("rebase: %s is upstream now: drop it from %s" % (name, LIST))
-        repo.update_ref(name, cur, head)
-        moved[old_head] = cur
-        done.append(name)
-    if os.path.exists(path):
-        os.unlink(path)
-    rebase_list(repo, new)
-    print("rebase: every branch is on %s" % new[:12])
-    for d in state["dropped"]:
-        print("rebase: %s %s became empty" % (d["branch"], d["commit"][:12]))
-    cmd_sync(repo, args)
+        else:
+            if cur == onto:
+                print("rebase: %s is upstream now: drop it from %s" % (name, LIST))
+                if "upstream" in state:
+                    state["upstream"].append(name)
+            repo.update_ref(name, cur, head)
+            moved[old_head] = cur
+            done.append(name)
+
+
+def rebase_dry_run(repo, args):
+    """Tries the rebase onto args.base, then the sync and the check of the
+    moved branches, moving no ref: the moves stay in repo.moved. Prints a
+    Markdown report, writes it as JSON to args.json, and fails unless the
+    branches move, the sync applies and the check passes."""
+    state = rebase_state(repo, args.base)
+    state.update(conflicts=[], blocked=[], upstream=[])
+    report = {"base": state["base"], "new": state["new"],
+              "upstream_commits": int(repo.out("rev-list", "--count", state["new"],
+                                               "^" + state["base"])),
+              "entries": len(state["entries"]), "clean": False, "datadog": None,
+              "error": None, "restacked": []}
+    stage = "rebase"
+    with contextlib.redirect_stdout(sys.stderr):
+        move_branches(repo, state)
+        if not state["conflicts"]:
+            rebase_list(repo, state["new"])
+            try:
+                stage = "sync"
+                head = cmd_sync(repo, args)
+                # The sync moves the branches built on datadog; then, as
+                # after a hand rebase, restack the branches stacked on them.
+                pairs = []
+                for e in state["entries"]:
+                    name = entry_branch(e)
+                    if on_datadog(e) and repo.head(name) != state["heads"][name]:
+                        pairs += [name, state["heads"][name]]
+                if pairs:
+                    stage = "restack"
+                    before = dict(repo.moved)
+                    cmd_restack(repo, argparse.Namespace(pairs=pairs))
+                    report["restacked"] = [n for n in repo.moved
+                                           if repo.moved[n] != before.get(n)]
+                    if report["restacked"]:
+                        stage = "sync"
+                        head = cmd_sync(repo, args)
+                stage = "check"
+                spec, base, resolutions = load(repo)
+                found = problems(repo, spec, base, resolutions, head)
+                if found:
+                    report["error"] = "check: " + "; ".join(found)
+                else:
+                    report["datadog"] = head
+            except Conflict as c:
+                state["conflicts"].append({
+                    "stage": stage, "branch": c.branch, "commit": c.commit, "onto": c.onto,
+                    "subject": repo.out("log", "-1", "--format=%s", c.commit),
+                    "paths": c.paths})
+            except Error as e:
+                report["error"] = "%s: %s" % (stage, e)
+    for k in ("conflicts", "blocked", "upstream", "dropped"):
+        report[k] = state[k]
+    report["clean"] = report["datadog"] is not None
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(report, f, indent=1)
+            f.write("\n")
+    print(dry_run_markdown(report, repo.out("log", "-1", "--format=%cs", state["new"])))
+    if not report["clean"]:
+        sys.exit(1)
+
+
+def dry_run_markdown(r, date):
+    """Returns the Markdown report of a dry run."""
+    lines = ["Rebase of the %d entries from %s onto upstream master %s (%s, %d commits ahead):"
+             % (r["entries"], r["base"][:12], r["new"][:12], date, r["upstream_commits"]), ""]
+    if r["clean"]:
+        lines.append("**Clean**: every branch moves, the sync applies, and datadog would be "
+                     "`%s`." % r["datadog"][:12])
+    elif r["conflicts"]:
+        lines.append("**%d conflicting entries**: rebase each by hand, then run "
+                     "`datadog.py rebase --continue`." % len(r["conflicts"]))
+    else:
+        lines.append("**Broken**: %s" % r["error"])
+    if r["conflicts"]:
+        lines += ["", "| Entry | Stage | Commit | Conflicting paths |", "|---|---|---|---|"]
+        for c in r["conflicts"]:
+            lines.append("| `%s` | %s | %s %s | %s |" % (
+                c["branch"], c["stage"], c["commit"][:12], c["subject"].replace("|", "\\|"),
+                "<br>".join("`%s`" % p for p in c["paths"])))
+    if r["restacked"]:
+        lines += ["", "Stacked on a branch that the sync moved, so restacked before syncing "
+                  "again, as `datadog.py restack` would: %s." % ", ".join(
+                      "`%s`" % b for b in r["restacked"])]
+    if r["blocked"]:
+        lines += ["", "Stacked on a conflicting entry, so not tried: %s." % ", ".join(
+            "`%s` (on `%s`)" % (b["branch"], b["after"]) for b in r["blocked"])]
+    if r["upstream"]:
+        lines += ["", "Upstream now, so to drop from the list: %s." % ", ".join(
+            "`%s`" % b for b in r["upstream"])]
+    dropped = [d for d in r["dropped"] if d["branch"] not in r["upstream"]]
+    if dropped:
+        lines += ["", "Commits that became empty: %s." % ", ".join(
+            "`%s` %s" % (d["branch"], d["commit"][:12]) for d in dropped)]
+    return "\n".join(lines)
 
 
 def rebase_list(repo, new):
@@ -694,6 +856,72 @@ def cmd_notes(repo, args):
     print("wrote %s/manifest.json and %s/notes.md" % (args.dir, args.dir))
 
 
+def latest_release(releases, base_time):
+    """Returns the tag of the newest release, neither a draft nor a
+    prerelease, that upstream published at or before base_time: release
+    tags sit on stabilization branches, off master."""
+    best = None
+    for r in releases:
+        if r["draft"] or r["prerelease"] or not r["published_at"]:
+            continue
+        t = datetime.datetime.fromisoformat(r["published_at"].replace("Z", "+00:00"))
+        if t.timestamp() <= base_time and (best is None or t > best[0]):
+            best = (t, r["tag_name"])
+    if best is None:
+        raise Error("upstream published its releases after the base")
+    return best[1]
+
+
+def upstream_releases(spec):
+    upstream = spec.get("upstream", "ComplianceAsCode/content")
+    req = urllib.request.Request("https://api.github.com/repos/%s/releases?per_page=100"
+                                 % upstream, headers={"Accept": "application/vnd.github+json"})
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(req, timeout=60) as f:
+        return json.load(f)
+
+
+def tag_prefix(repo, base, releases):
+    """Returns v<release>-dd.<YYYYMMDD> for the base."""
+    date = repo.out("log", "-1", "--format=%cd", "--date=format-local:%Y%m%d", base,
+                    env={"TZ": "UTC"})
+    base_time = int(repo.out("log", "-1", "--format=%ct", base))
+    return "%s-dd.%s" % (latest_release(releases, base_time), date)
+
+
+def cmd_next_tag(repo, args):
+    """Prints the next release tag of rev: the prefix of the base, then one
+    more than the last tag with that prefix. Fails when rev has one."""
+    spec = None
+    if args.base:
+        base = repo.rev(args.base)
+    else:
+        spec, base, _ = load(repo)
+    if args.releases:
+        with open(args.releases) as f:
+            releases = json.load(f)
+    else:
+        releases = upstream_releases(spec or load(repo)[0])
+    prefix = tag_prefix(repo, base, releases)
+    if args.prefix:
+        print(prefix)
+        return
+    target = repo.rev(args.rev or repo.ref(TARGET))
+    last = 0
+    for ref in repo.out("for-each-ref", "--format=%(refname)",
+                        "refs/tags/%s.*" % prefix).splitlines():
+        tag = ref[len("refs/tags/"):]
+        m = TAG.match(tag)
+        if not m or not tag.startswith(prefix + "."):
+            continue
+        if repo.rev(ref) == target:
+            raise Error("%s is %s already" % (target[:12], tag))
+        last = max(last, int(m.group(3)))
+    print("%s.%d" % (prefix, last + 1))
+
+
 def main():
     p = argparse.ArgumentParser(description="build and check the datadog branch")
     p.add_argument("-C", dest="repo", default=".")
@@ -714,16 +942,31 @@ def main():
     r = sub.add_parser("rebase")
     r.add_argument("base", nargs="?")
     r.add_argument("--continue", dest="cont", action="store_true")
+    r.add_argument("--dry-run", action="store_true",
+                   help="move no ref, report every conflict, exit 1 unless clean")
+    r.add_argument("--json", help="with --dry-run, write the report to JSON")
     n = sub.add_parser("notes")
     n.add_argument("tag")
     n.add_argument("dir")
     n.add_argument("--rev")
+    t = sub.add_parser("next-tag")
+    t.add_argument("rev", nargs="?")
+    t.add_argument("--base", help="the base, instead of the one the list names")
+    t.add_argument("--releases",
+                   help="upstream's releases as the GitHub API lists them, instead of fetching")
+    t.add_argument("--prefix", action="store_true", help="print v<release>-dd.<YYYYMMDD>")
     args = p.parse_args()
+    dry = args.cmd == "rebase" and args.dry_run
     if args.cmd == "rebase" and not args.cont and not args.base:
         p.error("rebase needs a base or --continue")
-    repo = Repo(args.repo, args.remote, not args.no_sign)
+    if dry and args.cont:
+        p.error("rebase --dry-run takes a base, not --continue")
+    if args.cmd == "rebase" and args.json and not dry:
+        p.error("rebase --json needs --dry-run")
+    repo = Repo(args.repo, args.remote, not args.no_sign and not dry, dry)
     cmds = {"list": cmd_list, "sync": cmd_sync, "check": cmd_check, "restack": cmd_restack,
-            "rebase": cmd_rebase, "push": cmd_push, "notes": cmd_notes}
+            "rebase": cmd_rebase, "push": cmd_push, "notes": cmd_notes,
+            "next-tag": cmd_next_tag}
     if args.cmd not in cmds:
         p.error("missing command")
     try:
